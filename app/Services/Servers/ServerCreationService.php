@@ -16,6 +16,7 @@ use Pterodactyl\Repositories\Eloquent\ServerRepository;
 use Pterodactyl\Repositories\Wings\DaemonServerRepository;
 use Pterodactyl\Services\Deployment\FindViableNodesService;
 use Pterodactyl\Repositories\Eloquent\ServerVariableRepository;
+use Pterodactyl\Exceptions\DisplayException;
 use Pterodactyl\Services\Deployment\AllocationSelectionService;
 use Pterodactyl\Exceptions\Http\Connection\DaemonConnectionException;
 
@@ -175,6 +176,17 @@ class ServerCreationService
         $records = [$data['allocation_id']];
         if (isset($data['allocation_additional']) && is_array($data['allocation_additional'])) {
             $records = array_merge($records, $data['allocation_additional']);
+        }
+
+        $conflicting = Allocation::query()
+            ->whereIn('id', $records)
+            ->whereNotNull('server_id')
+            ->pluck('id');
+
+        if ($conflicting->isNotEmpty()) {
+            throw new DisplayException(
+                trans('exceptions.allocations.already_assigned', ['ids' => $conflicting->join(', ')])
+            );
         }
 
         Allocation::query()->whereIn('id', $records)->update([
