@@ -105,19 +105,17 @@ class SubuserController extends ClientApiController
                 'revoked' => true,
             ]);
 
-        // Only update the database and hit up the Wings instance to invalidate JTI's if the permissions
-        // have actually changed for the user.
+        // Only update the database and hit up the Wings instance to invalidate
+        // JTI's if the permissions have actually changed for the user.
         if ($permissions !== $current) {
             $log->transaction(function () use ($request, $subuser, $server) {
                 $this->repository->update($subuser->id, [
                     'permissions' => $this->getDefaultPermissions($request),
                 ]);
-
-                RevokeSftpAccessJob::dispatch($subuser->user->uuid, $server);
             });
-        }
 
-        $log->reset();
+            RevokeSftpAccessJob::dispatch($subuser->user->uuid, $server);
+        }
 
         return $this->fractal->item($subuser->refresh())
             ->transformWith($this->getTransformer(SubuserTransformer::class))
@@ -139,9 +137,9 @@ class SubuserController extends ClientApiController
 
         $log->transaction(function () use ($server, $subuser) {
             $subuser->delete();
-
-            RevokeSftpAccessJob::dispatch($subuser->user->uuid, $server);
         });
+
+        RevokeSftpAccessJob::dispatch($subuser->user->uuid, $server);
 
         return new JsonResponse([], JsonResponse::HTTP_NO_CONTENT);
     }
