@@ -86,27 +86,35 @@ class InitiateBackupService
             }
         }
 
-        // Check if the server has reached or exceeded its backup limit.
-        // completed_at == null will cover any ongoing backups, while is_successful == true will cover any completed backups.
-        $successful = $this->repository->getNonFailedBackups($server);
-        if (!$server->backup_limit || $successful->count() >= $server->backup_limit) {
-            // Do not allow the user to continue if this server is already at its limit and can't override.
-            if (!$override || $server->backup_limit <= 0) {
-                throw new TooManyBackupsException($server->backup_limit);
+        // Wrap the count check, optional oldest-backup deletion, and new-backup
+        // creation in a single database transaction with row-level locking so that
+        // concurrent requests cannot both pass the limit check, delete the same
+        // unlocked backup, and end up exceeding the server's backup quota.
+        return $this->connection->transaction(function () use ($server, $name, $override) {
+            $backups = $server->backups()->lockForUpdate()->get();
+
+            $nonFailed = $backups->filter(function (Backup $backup) {
+                return is_null($backup->completed_at) || $backup->is_successful;
+            });
+
+            // Check if the server has reached or exceeded its backup limit.
+            if ($server->backup_limit && $nonFailed->count() >= $server->backup_limit) {
+                // Do not allow the user to continue if this server is already at its limit and can't override.
+                if (!$override || $server->backup_limit <= 0) {
+                    throw new TooManyBackupsException($server->backup_limit);
+                }
+
+                // Get the oldest backup the server has that is not "locked" (indicating a backup
+                // that should never be automatically purged). If no unlocked backup exists we
+                // cannot proceed.
+                $oldest = $nonFailed->where('is_locked', false)->sortBy('created_at')->first();
+                if (!$oldest) {
+                    throw new TooManyBackupsException($server->backup_limit);
+                }
+
+                $this->deleteBackupService->handle($oldest);
             }
 
-            // Get the oldest backup the server has that is not "locked" (indicating a backup that should
-            // never be automatically purged). If we find a backup we will delete it and then continue with
-            // this process. If no backup is found that can be used an exception is thrown.
-            $oldest = $successful->where('is_locked', false)->orderBy('created_at')->first();
-            if (!$oldest) {
-                throw new TooManyBackupsException($server->backup_limit);
-            }
-
-            $this->deleteBackupService->handle($oldest);
-        }
-
-        return $this->connection->transaction(function () use ($server, $name) {
             /** @var Backup $backup */
             $backup = $this->repository->create([
                 'server_id' => $server->id,
