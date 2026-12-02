@@ -19,6 +19,28 @@ class ProcessRunnableCommand extends Command
      */
     public function handle(): int
     {
+        // Recover schedules that are stuck in processing state due to a queue
+        // service restart or other interruption mid-execution. A schedule is
+        // considered stuck when is_processing is true but next_run_at has
+        // already passed — meaning the cron window closed without the run
+        // completing. The interrupted run is treated as a failure: the
+        // schedule will be picked up again naturally on the next cron cycle
+        // since next_run_at was already advanced when processing began.
+        $stuckSchedules = Schedule::query()
+            ->with('tasks')
+            ->where('is_processing', true)
+            ->whereRaw('next_run_at <= NOW()')
+            ->get();
+
+        foreach ($stuckSchedules as $stuck) {
+            $this->warn("Schedule #{$stuck->id} ({$stuck->name}) was stuck in processing; interrupted run treated as failure.");
+
+            $stuck->tasks()->update(['is_queued' => false]);
+            $stuck->forceFill([
+                'is_processing' => false,
+            ])->save();
+        }
+
         $schedules = Schedule::query()
             ->with('tasks')
             ->whereRelation('server', fn (Builder $builder) => $builder->whereNull('status'))

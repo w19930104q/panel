@@ -45,6 +45,17 @@ class RunTaskJob implements ShouldQueue
             return;
         }
 
+        // If the schedule is no longer marked as processing, it means the
+        // schedule was recovered from a stuck state (e.g. queue restart
+        // mid-execution). The interrupted run is already treated as a failure
+        // and the schedule will run fresh on its next cron cycle. Do not
+        // re-execute this task or chain subsequent tasks — just clean up.
+        if (!$this->task->schedule->is_processing && !$this->manualRun) {
+            $this->markTaskNotQueued();
+
+            return;
+        }
+
         $server = $this->task->server;
         // If we made it to this point and the server status is not null it means the
         // server was likely suspended or marked as reinstalling after the schedule
