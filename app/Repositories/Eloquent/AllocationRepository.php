@@ -58,7 +58,7 @@ class AllocationRepository extends EloquentRepository implements AllocationRepos
      */
     public function getRandomAllocation(array $nodes, array $ports, bool $dedicated = false): ?Allocation
     {
-        $query = Allocation::query()->whereNull('server_id');
+        $query = Allocation::query()->whereNull('server_id')->lockForUpdate();
 
         if (!empty($nodes)) {
             $query->whereIn('node_id', $nodes);

@@ -17,6 +17,7 @@ use Pterodactyl\Repositories\Wings\DaemonServerRepository;
 use Pterodactyl\Services\Deployment\FindViableNodesService;
 use Pterodactyl\Repositories\Eloquent\ServerVariableRepository;
 use Pterodactyl\Services\Deployment\AllocationSelectionService;
+use Pterodactyl\Exceptions\AutoDeploymentException;
 use Pterodactyl\Exceptions\Http\Connection\DaemonConnectionException;
 
 class ServerCreationService
@@ -51,20 +52,14 @@ class ServerCreationService
      */
     public function handle(array $data, ?DeploymentObject $deployment = null): Server
     {
-        // If a deployment object has been passed we need to get the allocation
-        // that the server should use, and assign the node from that allocation.
-        if ($deployment instanceof DeploymentObject) {
-            $allocation = $this->configureDeployment($data, $deployment);
-            $data['allocation_id'] = $allocation->id;
-            $data['node_id'] = $allocation->node_id;
-        }
-
-        // Auto-configure the node based on the selected allocation
-        // if no node was defined.
-        if (empty($data['node_id'])) {
-            Assert::false(empty($data['allocation_id']), 'Expected a non-empty allocation_id in server creation data.');
-
-            $data['node_id'] = Allocation::query()->findOrFail($data['allocation_id'])->node_id;
+        // Validate node/allocation linkage before entering the transaction.
+        // For non-deployment requests the allocation (and thus node) must be
+        // provided explicitly.
+        if (!($deployment instanceof DeploymentObject)) {
+            if (empty($data['node_id'])) {
+                Assert::false(empty($data['allocation_id']), 'Expected a non-empty allocation_id in server creation data.');
+                $data['node_id'] = Allocation::query()->findOrFail($data['allocation_id'])->node_id;
+            }
         }
 
         if (empty($data['nest_id'])) {
@@ -80,10 +75,23 @@ class ServerCreationService
         // Due to the design of the Daemon, we need to persist this server to the disk
         // before we can actually create it on the Daemon.
         //
-        // If that connection fails out we will attempt to perform a cleanup by just
+        // For auto-deployments the allocation selection AND server persistence are
+        // wrapped in a single database transaction with row-level locking so that
+        // concurrent deployment requests cannot claim the same allocation.
+        //
+        // If the Daemon connection fails we will attempt to perform a cleanup by
         // deleting the server itself from the system.
         /** @var Server $server */
-        $server = $this->connection->transaction(function () use ($data, $eggVariableData) {
+        $server = $this->connection->transaction(function () use ($data, $deployment, $eggVariableData) {
+            // Auto-deployment: find a viable node + allocation inside the
+            // transaction so that the locked allocation row stays locked
+            // until the server row is committed.
+            if ($deployment instanceof DeploymentObject) {
+                $allocation = $this->configureDeployment($data, $deployment);
+                $data['allocation_id'] = $allocation->id;
+                $data['node_id'] = $allocation->node_id;
+            }
+
             // Create the server and assign any additional allocations to it.
             $server = $this->createModel($data);
 
@@ -172,14 +180,30 @@ class ServerCreationService
      */
     private function storeAssignedAllocations(Server $server, array $data): void
     {
-        $records = [$data['allocation_id']];
-        if (isset($data['allocation_additional']) && is_array($data['allocation_additional'])) {
-            $records = array_merge($records, $data['allocation_additional']);
+        // Atomically claim the primary allocation.  The row-level lock
+        // acquired during getRandomAllocation guards against concurrent
+        // claims, but the whereNull guard adds an extra safety net: if
+        // the allocation was somehow taken between selection and this
+        // update the affected-row count will be 0 and we surface a
+        // clear, retriable error.
+        $primaryId = $data['allocation_id'];
+        $updated = Allocation::query()
+            ->where('id', $primaryId)
+            ->whereNull('server_id')
+            ->update(['server_id' => $server->id]);
+
+        if ($updated === 0) {
+            throw new AutoDeploymentException(
+                trans('exceptions.deployment.allocation_taken')
+            );
         }
 
-        Allocation::query()->whereIn('id', $records)->update([
-            'server_id' => $server->id,
-        ]);
+        if (isset($data['allocation_additional']) && is_array($data['allocation_additional'])) {
+            Allocation::query()
+                ->whereIn('id', $data['allocation_additional'])
+                ->whereNull('server_id')
+                ->update(['server_id' => $server->id]);
+        }
     }
 
     /**
