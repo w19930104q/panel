@@ -121,35 +121,35 @@ class EggConfigurationService
     }
 
     /**
-     * Replaces the legacy modifies from eggs with their new counterpart. The legacy Daemon would
-     * set SERVER_MEMORY, SERVER_IP, and SERVER_PORT with their respective values on the Daemon
-     * side. Ensure that anything referencing those properly replaces them with the matching config
-     * value.
+     * Maps a legacy placeholder key to its modern equivalent without modifying any strings.
      */
-    protected function replaceLegacyModifiers(string $key, string $value): string
+    protected function mapLegacyKey(string $key): string
     {
         switch ($key) {
             case 'config.docker.interface':
-                $replace = 'config.docker.network.interface';
-                break;
+                return 'config.docker.network.interface';
             case 'server.build.env.SERVER_MEMORY':
             case 'env.SERVER_MEMORY':
-                $replace = 'server.build.memory';
-                break;
+                return 'server.build.memory';
             case 'server.build.env.SERVER_IP':
             case 'env.SERVER_IP':
-                $replace = 'server.build.default.ip';
-                break;
+                return 'server.build.default.ip';
             case 'server.build.env.SERVER_PORT':
             case 'env.SERVER_PORT':
-                $replace = 'server.build.default.port';
-                break;
+                return 'server.build.default.port';
             default:
-                // By default, we don't need to change anything, only if we ended up matching a specific legacy item.
-                $replace = $key;
+                return $key;
         }
+    }
 
-        return str_replace("{{{$key}}}", "{{{$replace}}}", $value);
+    /** @deprecated Use mapLegacyKey instead. */
+    protected function replaceLegacyModifiers(string $key, string $value): string
+    {
+        $mapped = $this->mapLegacyKey($key);
+        if ($mapped !== $key) {
+            return str_replace("{{{$key}}}", "{{{$mapped}}}", $value);
+        }
+        return $value;
     }
 
     protected function matchAndReplaceKeys(mixed $value, array $structure): mixed
@@ -157,47 +157,45 @@ class EggConfigurationService
         preg_match_all('/{{(?<key>[\w.-]*)}}/', $value, $matches);
 
         foreach ($matches['key'] as $key) {
-            // Matched something in {{server.X}} format, now replace that with the actual
-            // value from the server properties.
-            //
-            // The Daemon supports server.X, env.X, and config.X placeholders.
             if (!Str::startsWith($key, ['server.', 'env.', 'config.'])) {
                 continue;
             }
 
-            // Don't do a replacement on anything that is not a string, we don't want to unintentionally
-            // modify the resulting output.
             if (!is_string($value)) {
                 continue;
             }
 
-            $value = $this->replaceLegacyModifiers($key, $value);
+            $effectiveKey = $this->mapLegacyKey($key);
 
-            // We don't want to do anything with config keys since the Daemon will need to handle
-            // that. For example, the Spigot egg uses "config.docker.interface" to identify the Docker
-            // interface to proxy through, but the Panel would be unaware of that.
-            if (Str::startsWith($key, 'config.')) {
+            // Config keys are left for the Daemon to resolve; only rewrite the
+            // placeholder when a legacy modifier maps to a different config key.
+            if (Str::startsWith($effectiveKey, 'config.')) {
+                if ($key !== $effectiveKey) {
+                    $value = str_replace("{{{$key}}}", "{{{$effectiveKey}}}", $value);
+                }
                 continue;
             }
 
-            // Replace anything starting with "server." with the value out of the server configuration
-            // array that used to be created for the old daemon.
-            if (Str::startsWith($key, 'server.')) {
-                $plucked = Arr::get($structure, preg_replace('/^server\./', '', $key), '');
+            // Resolve using the effective key so that old variable names (e.g.
+            // {{server.build.env.SERVER_MEMORY}}) and new names (e.g.
+            // {{server.build.memory}}) always produce the same result.
+            // Always replace the *original* placeholder in the value string.
+            if (Str::startsWith($effectiveKey, 'server.')) {
+                $plucked = Arr::get($structure, preg_replace('/^server\./', '', $effectiveKey), '');
 
                 $value = str_replace("{{{$key}}}", $plucked, $value);
                 continue;
             }
 
-            // Finally, replace anything starting with env. with the expected environment
-            // variable from the server configuration.
-            $plucked = Arr::get(
-                $structure,
-                preg_replace('/^env\./', 'build.env.', $key),
-                ''
-            );
+            if (Str::startsWith($effectiveKey, 'env.')) {
+                $plucked = Arr::get(
+                    $structure,
+                    preg_replace('/^env\./', 'build.env.', $effectiveKey),
+                    ''
+                );
 
-            $value = str_replace("{{{$key}}}", $plucked, $value);
+                $value = str_replace("{{{$key}}}", $plucked, $value);
+            }
         }
 
         return $value;
